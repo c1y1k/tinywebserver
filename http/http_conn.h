@@ -23,8 +23,13 @@
 
 #include "../lock/locker.h"
 #include "../CGImysql/sql_connection_pool.h"
-#include "../timer/lst_timer.h"
 #include "../log/log.h"
+
+// 前向声明（time_wheel_timer.h 中有 http_conn 的前向声明，但我们只需要避免循环包含）
+// 注意：time_wheel_timer.h 中的 client_data 包含 http_conn* 指针，
+// 但 http_conn 不需要直接依赖 time_wheel_timer.h 中的具体实现，
+// 通过前向声明即可。
+class time_wheel;
 
 class http_conn
 {
@@ -67,6 +72,12 @@ public:
         LINE_BAD,
         LINE_OPEN
     };
+    enum HTTP_VERSION
+    { 
+	HTTP_10,
+	HTTP_11,
+	HTTP_UNSUPPORTED 
+    };
 
 public:
     http_conn() {}
@@ -86,7 +97,6 @@ public:
     void initresultFile(connection_pool *connPool);
     int timer_flag;
     int improv;
-
 
 private:
     void init();
@@ -140,6 +150,7 @@ private:
     int bytes_to_send;
     int bytes_have_send;
     char *doc_root;
+    HTTP_VERSION m_http_version;
 
     map<string, string> m_users;
     int m_SQLVerify;

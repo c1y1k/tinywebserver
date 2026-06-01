@@ -147,6 +147,7 @@ void http_conn::close_conn(bool real_close)
 void http_conn::init(int sockfd, const sockaddr_in &addr, char *root, int SQLVerify, int TRIGMode,
                      int close_log, string user, string passwd, string sqlname)
 {
+    m_TRIGMode = TRIGMode;
     m_sockfd = sockfd;
     m_address = addr;
 
@@ -156,7 +157,6 @@ void http_conn::init(int sockfd, const sockaddr_in &addr, char *root, int SQLVer
     //当浏览器出现连接重置时，可能是网站根目录出错或http响应格式出错或者访问的文件中内容完全为空
     doc_root = root;
     m_SQLVerify = SQLVerify;
-    m_TRIGMode = TRIGMode;
     m_close_log = close_log;
 
     strcpy(sql_user, user.c_str());
@@ -273,7 +273,7 @@ bool http_conn::read_once()
     }
 }
 
-//解析http请求行，获得请求方法，目标url及http版本号
+// 解析http请求行，获得请求方法、目标url及http版本号
 http_conn::HTTP_CODE http_conn::parse_request_line(char *text)
 {
     m_url = strpbrk(text, " \t");
@@ -292,29 +292,42 @@ http_conn::HTTP_CODE http_conn::parse_request_line(char *text)
     }
     else
         return BAD_REQUEST;
+
     m_url += strspn(m_url, " \t");
     m_version = strpbrk(m_url, " \t");
     if (!m_version)
         return BAD_REQUEST;
     *m_version++ = '\0';
     m_version += strspn(m_version, " \t");
-    if (strcasecmp(m_version, "HTTP/1.1") != 0)
+
+    // ========== 修改部分：支持 HTTP/1.0 和 1.1 ==========
+    if (strcasecmp(m_version, "HTTP/1.1") == 0)
+    {
+        m_http_version = HTTP_11;          // 新增：记录版本（需要在类中添加枚举和成员）
+        m_linger = true;                   // HTTP/1.1 默认长连接
+    }
+    else if (strcasecmp(m_version, "HTTP/1.0") == 0)
+    {
+        m_http_version = HTTP_10;
+        m_linger = false;                  // HTTP/1.0 默认短连接
+    }
+    else
         return BAD_REQUEST;
+    // ====================================================
+
     if (strncasecmp(m_url, "http://", 7) == 0)
     {
         m_url += 7;
         m_url = strchr(m_url, '/');
     }
-
     if (strncasecmp(m_url, "https://", 8) == 0)
     {
         m_url += 8;
         m_url = strchr(m_url, '/');
     }
-
     if (!m_url || m_url[0] != '/')
         return BAD_REQUEST;
-    //当url为/时，显示判断界面
+    // 当url为/时，显示判断界面
     if (strlen(m_url) == 1)
         strcat(m_url, "judge.html");
     m_check_state = CHECK_STATE_HEADER;
@@ -335,12 +348,13 @@ http_conn::HTTP_CODE http_conn::parse_headers(char *text)
     }
     else if (strncasecmp(text, "Connection:", 11) == 0)
     {
-        text += 11;
-        text += strspn(text, " \t");
-        if (strcasecmp(text, "keep-alive") == 0)
-        {
-            m_linger = true;
-        }
+    	text += 11;
+    	text += strspn(text, " \t");
+    	if (strcasecmp(text, "keep-alive") == 0) {
+        	m_linger = true;          // 显式要求长连接
+    	} else if (strcasecmp(text, "close") == 0) {
+        	m_linger = false;         // 显式要求关闭
+    	}
     }
     else if (strncasecmp(text, "Content-length:", 15) == 0)
     {
@@ -793,7 +807,7 @@ bool http_conn::add_response(const char *format, ...)
 }
 bool http_conn::add_status_line(int status, const char *title)
 {
-    return add_response("%s %d %s\r\n", "HTTP/1.1", status, title);
+    return add_response("%s %d %s\r\n", (m_http_version == HTTP_11) ? "HTTP/1.1" : "HTTP/1.0", status, title);
 }
 bool http_conn::add_headers(int content_len)
 {
@@ -810,7 +824,7 @@ bool http_conn::add_content_type()
 }
 bool http_conn::add_linger()
 {
-    return add_response("Connection:%s\r\n", (m_linger == true) ? "keep-alive" : "close");
+    return add_response("Connection: %s\r\n", m_linger ? "keep-alive" : "close");
 }
 bool http_conn::add_blank_line()
 {
@@ -892,5 +906,8 @@ void http_conn::process()
     {
         close_conn();
     }
-    modfd(m_epollfd, m_sockfd, EPOLLOUT, m_TRIGMode);
+    else
+    {
+        modfd(m_epollfd, m_sockfd, EPOLLOUT, m_TRIGMode);
+    }
 }

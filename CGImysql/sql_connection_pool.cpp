@@ -62,41 +62,41 @@ void connection_pool::init(string url, string User, string PassWord, string DBNa
 //当有请求时，从数据库连接池中返回一个可用连接，更新使用和空闲连接数
 MYSQL *connection_pool::GetConnection()
 {
-	MYSQL *con = NULL;
-
-	if (0 == connList.size())
-		return NULL;
-
-	reserve.wait();
-	
-	lock.lock();
-
-	con = connList.front();
-	connList.pop_front();
-
-	--m_FreeConn;
-	++m_CurConn;
-
-	lock.unlock();
-	return con;
+    MYSQL *con = NULL;
+    
+    lock.lock();
+    // 只要连接池为空，就释放锁并等待信号量，直到有连接可用
+    while (connList.empty()) {
+        lock.unlock();
+        reserve.wait();          // 阻塞，直到 ReleaseConnection 发送信号
+        lock.lock();
+    }
+    
+    // 此时一定至少有一个连接可用
+    con = connList.front();
+    connList.pop_front();
+    
+    --m_FreeConn;
+    ++m_CurConn;
+    
+    lock.unlock();
+    return con;
 }
 
 //释放当前使用的连接
 bool connection_pool::ReleaseConnection(MYSQL *con)
 {
-	if (NULL == con)
-		return false;
-
-	lock.lock();
-
-	connList.push_back(con);
-	++m_FreeConn;
-	--m_CurConn;
-
-	lock.unlock();
-
-	reserve.post();
-	return true;
+    if (NULL == con)
+        return false;
+    
+    lock.lock();
+    connList.push_back(con);
+    ++m_FreeConn;
+    --m_CurConn;
+    lock.unlock();
+    
+    reserve.post();    // 通知可能正在等待的线程
+    return true;
 }
 
 //销毁数据库连接池
