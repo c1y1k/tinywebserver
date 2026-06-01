@@ -1,5 +1,11 @@
 #include "webserver.h"
 
+volatile sig_atomic_t stop_flag = 0;
+
+void sig_handler(int) {
+    stop_flag = 1;
+}
+
 // ========== 工具函数（替代原 Utils 类的部分功能） ==========
 static void setnonblocking(int fd) {
     int old_option = fcntl(fd, F_GETFL);
@@ -9,6 +15,7 @@ static void setnonblocking(int fd) {
 
 static void addfd(int epollfd, int fd, bool one_shot, int trigmode) {
     epoll_event event;
+    memset(&event, 0, sizeof(event));
     event.data.fd = fd;
     event.events = EPOLLIN | EPOLLRDHUP;
     if (trigmode == 1) event.events |= EPOLLET;
@@ -74,6 +81,7 @@ WebServer::~WebServer() {
     delete[] users;
     delete[] users_timer;
     delete m_pool;
+    free(m_root);
 }
 
 void WebServer::init(int port, string user, string passWord, string databaseName,
@@ -168,6 +176,9 @@ void WebServer::eventListen() {
 
     // 不再使用管道和信号，忽略 SIGPIPE
     signal(SIGPIPE, SIG_IGN);
+
+    signal(SIGTERM, sig_handler);
+    signal(SIGINT, sig_handler);
 }
 
 // ========== 时间轮定时器相关方法 ==========
@@ -320,9 +331,7 @@ void WebServer::dealwithwrite(int sockfd) {
 
 // ========== 事件循环 ==========
 void WebServer::eventLoop() {
-    bool stop_server = false;
-
-    while (!stop_server) {
+    while (!stop_flag) {
         int number = epoll_wait(m_epollfd, events, MAX_EVENT_NUMBER, 1000);
         if (number < 0 && errno != EINTR) {
             LOG_ERROR("%s", "epoll failure");
