@@ -94,6 +94,7 @@ int setnonblocking(int fd)
 void addfd(int epollfd, int fd, bool one_shot, int TRIGMode)
 {
     epoll_event event;
+    memset(&event, 0, sizeof(event));
     event.data.fd = fd;
 
     if (1 == TRIGMode)
@@ -118,6 +119,7 @@ void removefd(int epollfd, int fd)
 void modfd(int epollfd, int fd, int ev, int TRIGMode)
 {
     epoll_event event;
+    memset(&event, 0, sizeof(event));
     event.data.fd = fd;
 
     if (1 == TRIGMode)

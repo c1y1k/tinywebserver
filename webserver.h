@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <cassert>
 #include <sys/epoll.h>
+#include <signal.h>
 
 #include "./threadpool/threadpool.h"
 #include "./http/http_conn.h"
