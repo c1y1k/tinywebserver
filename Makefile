@@ -4,7 +4,7 @@ LDFLAGS = -L/usr/lib64/mysql -lmysqlclient -lpthread
 
 all: server
 
-server: main.cpp http/http_conn.cpp log/log.cpp CGImysql/sql_connection_pool.cpp webserver.cpp config.cpp
+server: main.cpp http/http_conn.cpp log/log.cpp CGImysql/sql_connection_pool.cpp webserver.cpp config.cpp subreactor/subreactor.cpp
 	$(CC) -o server $^ $(CFLAGS) $(LDFLAGS)
 
 clean:

@@ -131,14 +131,16 @@ void modfd(int epollfd, int fd, int ev, int TRIGMode)
 }
 
 int http_conn::m_user_count = 0;
-int http_conn::m_epollfd = -1;
+
 
 //关闭连接，关闭一个连接，客户总量减一
 void http_conn::close_conn(bool real_close)
 {
     if (real_close && (m_sockfd != -1))
     {
-        printf("close %d\n", m_sockfd);
+        //printf("close %d\n", m_sockfd);
+        // 释放 mmap 映射的文件内存，防止内存泄漏
+        unmap();
         removefd(m_epollfd, m_sockfd);
         m_sockfd = -1;
         m_user_count--;
@@ -147,8 +149,14 @@ void http_conn::close_conn(bool real_close)
 
 //初始化连接,外部调用初始化套接字地址
 void http_conn::init(int sockfd, const sockaddr_in &addr, char *root, int SQLVerify, int TRIGMode,
-                     int close_log, string user, string passwd, string sqlname)
+                     int close_log, string user, string passwd, string sqlname, int epollfd)
 {
+    if (epollfd != -1) {
+        m_epollfd = epollfd;
+    }
+    // If epollfd parameter is not provided (default -1),
+    // keep the existing m_epollfd (set via static assignment in eventListen).
+
     m_TRIGMode = TRIGMode;
     m_sockfd = sockfd;
     m_address = addr;
@@ -190,6 +198,8 @@ void http_conn::init()
     m_state = 0;
     timer_flag = 0;
     improv = 0;
+    // 清除 mmap 指针，防止 keep-alive 重用连接时出现悬挂指针
+    m_file_address = 0;
 
     memset(m_read_buf, '\0', READ_BUFFER_SIZE);
     memset(m_write_buf, '\0', WRITE_BUFFER_SIZE);
@@ -597,132 +607,53 @@ http_conn::HTTP_CODE http_conn::do_request()
                 }
             }
         }
+    }
 
-        //CGI多进程登录校验,不用数据库连接池
-        //子进程完成注册和登录
-        else
+    // 非 CGI 请求的处理：打开文件并提供 mmap 映射
+    // 只有当 cgi 标志为 0 时，才处理普通文件请求
+    if (0 == cgi)
+    {
+        // 获取文件状态信息
+        if (stat(m_real_file, &m_file_stat) < 0)
         {
-            //fd[0]:读管道，fd[1]:写管道
-            pid_t pid;
-            int pipefd[2];
-            if (pipe(pipefd) < 0)
-            {
-                LOG_ERROR("pipe() error:%d", 4);
-                return BAD_REQUEST;
-            }
-            if ((pid = fork()) < 0)
-            {
-                LOG_ERROR("fork() error:%d", 3);
-                return BAD_REQUEST;
-            }
-
-            if (pid == 0)
-            {
-                //标准输出，文件描述符是1，然后将输出重定向到管道写端
-                dup2(pipefd[1], 1);
-
-                //关闭管道的读端
-                close(pipefd[0]);
-
-                //父进程去执行cgi程序
-                execl(m_real_file, &flag, name, password, "2", sql_user, sql_passwd, sql_name, NULL);
-            }
-            else
-            {
-                //子进程关闭写端，打开读端，读取父进程的输出
-                close(pipefd[1]);
-                char result;
-                int ret = read(pipefd[0], &result, 1);
-
-                if (ret != 1)
-                {
-                    LOG_ERROR("管道read error:ret=%d", ret);
-                    return BAD_REQUEST;
-                }
-                if (flag == '2')
-                {
-                    LOG_INFO("%s", "登录检测");
-
-
-                    //当用户名和密码正确，则显示welcome界面，否则显示错误界面
-                    if (result == '1')
-                        strcpy(m_url, "/welcome.html");
-                    else
-                        strcpy(m_url, "/logError.html");
-                }
-                else if (flag == '3')
-                {
-                    LOG_INFO("%s", "注册检测");
-
-                    //当成功注册后，则显示登陆界面，否则显示错误界面
-                    if (result == '1')
-                        strcpy(m_url, "/log.html");
-                    else
-                        strcpy(m_url, "/registerError.html");
-                }
-                //回收进程资源
-                waitpid(pid, NULL, 0);
-            }
+            return NO_RESOURCE;
         }
+
+        // 判断文件权限（其他用户是否有读权限）
+        if (!(m_file_stat.st_mode & S_IROTH))
+        {
+            return FORBIDDEN_REQUEST;
+        }
+
+        // 如果是目录，返回 BAD_REQUEST
+        if (S_ISDIR(m_file_stat.st_mode))
+        {
+            return BAD_REQUEST;
+        }
+
+        // 以只读方式打开文件
+        int fd = open(m_real_file, O_RDONLY);
+        if (fd < 0)
+        {
+            return NO_RESOURCE;
+        }
+
+        // 创建内存映射
+        m_file_address = (char *)mmap(0, m_file_stat.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        close(fd);
+
+        if (m_file_address == MAP_FAILED)
+        {
+            return NO_RESOURCE;
+        }
+
+        return FILE_REQUEST;
     }
 
-    if (*(p + 1) == '0')
-    {
-        char *m_url_real = (char *)malloc(sizeof(char) * 200);
-        strcpy(m_url_real, "/register.html");
-        strncpy(m_real_file + len, m_url_real, strlen(m_url_real));
-
-        free(m_url_real);
-    }
-    else if (*(p + 1) == '1')
-    {
-        char *m_url_real = (char *)malloc(sizeof(char) * 200);
-        strcpy(m_url_real, "/log.html");
-        strncpy(m_real_file + len, m_url_real, strlen(m_url_real));
-
-        free(m_url_real);
-    }
-    else if (*(p + 1) == '5')
-    {
-        char *m_url_real = (char *)malloc(sizeof(char) * 200);
-        strcpy(m_url_real, "/picture.html");
-        strncpy(m_real_file + len, m_url_real, strlen(m_url_real));
-
-        free(m_url_real);
-    }
-    else if (*(p + 1) == '6')
-    {
-        char *m_url_real = (char *)malloc(sizeof(char) * 200);
-        strcpy(m_url_real, "/video.html");
-        strncpy(m_real_file + len, m_url_real, strlen(m_url_real));
-
-        free(m_url_real);
-    }
-    else if (*(p + 1) == '7')
-    {
-        char *m_url_real = (char *)malloc(sizeof(char) * 200);
-        strcpy(m_url_real, "/fans.html");
-        strncpy(m_real_file + len, m_url_real, strlen(m_url_real));
-
-        free(m_url_real);
-    }
-    else
-        strncpy(m_real_file + len, m_url, FILENAME_LEN - len - 1);
-
-    if (stat(m_real_file, &m_file_stat) < 0)
-        return NO_RESOURCE;
-
-    if (!(m_file_stat.st_mode & S_IROTH))
-        return FORBIDDEN_REQUEST;
-
-    if (S_ISDIR(m_file_stat.st_mode))
-        return BAD_REQUEST;
-
-    int fd = open(m_real_file, O_RDONLY);
-    m_file_address = (char *)mmap(0, m_file_stat.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
+    // CGI 程序执行完毕，返回对应的页面
     return FILE_REQUEST;
 }
+
 void http_conn::unmap()
 {
     if (m_file_address)
@@ -906,7 +837,11 @@ void http_conn::process()
     bool write_ret = process_write(read_ret);
     if (!write_ret)
     {
-        close_conn();
+        // 不在 process() 中直接调用 close_conn()，而是通过 timer_flag 信号
+        // 让 event loop 负责调用 deal_timer_wheel() → timer_callback() → close_conn()
+        // 这样可以确保定时器从时间轮中被正确删除，避免悬挂定时器。
+        timer_flag = 1;
+        improv = 1;
     }
     else
     {

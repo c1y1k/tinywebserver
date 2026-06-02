@@ -11,6 +11,8 @@
 class tw_timer;   // 前向声明
 class http_conn;  // 前向声明，用于 client_data 中的指针
 
+class SubReactor;
+
 /* 绑定 socket 和定时器的用户数据结构 */
 struct client_data {
     struct sockaddr_in address;   // 客户端地址
@@ -19,6 +21,8 @@ struct client_data {
     tw_timer *timer;              // 指向关联的定时器
     int epollfd;
     http_conn *conn;              // 指向对应的 http_conn 对象，便于回调中彻底清理
+    int reactor_id;
+    SubReactor* reactor_ptr;
 };
 
 /* 定时器类（时间轮节点） */

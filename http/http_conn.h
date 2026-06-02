@@ -20,15 +20,12 @@
 #include <sys/wait.h>
 #include <sys/uio.h>
 #include <map>
+#include <atomic>
 
 #include "../lock/locker.h"
 #include "../CGImysql/sql_connection_pool.h"
 #include "../log/log.h"
 
-// 前向声明（time_wheel_timer.h 中有 http_conn 的前向声明，但我们只需要避免循环包含）
-// 注意：time_wheel_timer.h 中的 client_data 包含 http_conn* 指针，
-// 但 http_conn 不需要直接依赖 time_wheel_timer.h 中的具体实现，
-// 通过前向声明即可。
 class time_wheel;
 
 class http_conn
@@ -84,7 +81,7 @@ public:
     ~http_conn() {}
 
 public:
-    void init(int sockfd, const sockaddr_in &addr, char *, int, int, int, string user, string passwd, string sqlname);
+    void init(int sockfd, const sockaddr_in &addr, char *, int, int, int, string user, string passwd, string sqlname, int epollfd = -1);
     void close_conn(bool real_close = true);
     void process();
     bool read_once();
@@ -119,7 +116,7 @@ private:
     bool add_blank_line();
 
 public:
-    static int m_epollfd;
+    int m_epollfd;
     static int m_user_count;
     MYSQL *mysql;
     int m_state;  //读为0, 写为1

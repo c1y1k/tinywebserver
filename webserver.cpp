@@ -13,6 +13,7 @@ static void setnonblocking(int fd) {
     fcntl(fd, F_SETFL, new_option);
 }
 
+/*
 static void addfd(int epollfd, int fd, bool one_shot, int trigmode) {
     epoll_event event;
     memset(&event, 0, sizeof(event));
@@ -23,6 +24,7 @@ static void addfd(int epollfd, int fd, bool one_shot, int trigmode) {
     epoll_ctl(epollfd, EPOLL_CTL_ADD, fd, &event);
     setnonblocking(fd);
 }
+*/
 
 static void show_error(int connfd, const char *info) {
     send(connfd, info, strlen(info), 0);
@@ -39,6 +41,7 @@ static void show_error(int connfd, const char *info) {
  *   - m_sockfd = -1
  * 这样保证 m_user_count 始终正确递减，不会因超时连接泄漏文件描述符槽位。
  */
+/*
 void WebServer::timer_callback(client_data *user_data) {
     if (!user_data || user_data->sockfd == -1) return;
 
@@ -55,6 +58,7 @@ void WebServer::timer_callback(client_data *user_data) {
 
     user_data->sockfd = -1;   // 标记已关闭
 }
+*/
 
 // ========== 构造函数与析构函数 ==========
 WebServer::WebServer() {
@@ -67,10 +71,20 @@ WebServer::WebServer() {
     strcpy(m_root, server_path);
     strcat(m_root, root);
 
-    users_timer = new client_data[MAX_FD];
+    //users_timer = new client_data[MAX_FD];
 
     // 初始化管道 fd 为无效值
     m_pipefd[0] = m_pipefd[1] = -1;
+
+    /*
+    //子reactor相关
+    m_reactor_num = 3; // 可配置，或从 CPU 核数获取
+    for (int i = 0; i < m_reactor_num; ++i) 
+    {
+        m_subreactors.emplace_back(i, this);
+        //m_subreactors[i].start();
+    }
+    */
 }
 
 WebServer::~WebServer() {
@@ -79,7 +93,7 @@ WebServer::~WebServer() {
     if (m_pipefd[0] != -1) close(m_pipefd[0]);
     if (m_pipefd[1] != -1) close(m_pipefd[1]);
     delete[] users;
-    delete[] users_timer;
+    //delete[] users_timer;
     delete m_pool;
     free(m_root);
 }
@@ -99,6 +113,16 @@ void WebServer::init(int port, string user, string passWord, string databaseName
     m_TRIGMode = trigmode;
     m_close_log = close_log;
     m_actormodel = actor_model;
+    
+    
+    //子reactor相关
+    m_reactor_num = 3; // 可配置，或从 CPU 核数获取
+    for (int i = 0; i < m_reactor_num; ++i) 
+    {
+        m_subreactors.emplace_back(i, this);
+        //m_subreactors[i].start();
+    }
+    
 }
 
 void WebServer::trig_mode() {
@@ -167,12 +191,14 @@ void WebServer::eventListen() {
     ret = listen(m_listenfd, 5);
     assert(ret >= 0);
 
+    /*
     // epoll创建内核事件表
     m_epollfd = epoll_create(5);
     assert(m_epollfd != -1);
 
     addfd(m_epollfd, m_listenfd, false, m_LISTENTrigmode);
     http_conn::m_epollfd = m_epollfd;
+    */
 
     // 不再使用管道和信号，忽略 SIGPIPE
     signal(SIGPIPE, SIG_IGN);
@@ -181,6 +207,7 @@ void WebServer::eventListen() {
     signal(SIGINT, sig_handler);
 }
 
+/*
 // ========== 时间轮定时器相关方法 ==========
 void WebServer::timer(int connfd, struct sockaddr_in client_address) {
     users[connfd].init(connfd, client_address, m_root, m_SQLVerify, m_CONNTrigmode,
@@ -201,7 +228,9 @@ void WebServer::timer(int connfd, struct sockaddr_in client_address) {
         users_timer[connfd].timer = timer;
     }
 }
+*/
 
+/*
 // 重置连接超时（删除旧定时器，再添加新定时器）
 static void adjust_timer_wheel(time_wheel &wheel, client_data &client, int timeout) {
     tw_timer *old = client.timer;
@@ -228,7 +257,9 @@ static void deal_timer_wheel(time_wheel &wheel, client_data &client) {
         // client.timer 已经在 del_timer 中被置为 nullptr
     }
 }
+*/
 
+/*
 // ========== 事件处理函数 ==========
 bool WebServer::dealclinetdata() {
     struct sockaddr_in client_address;
@@ -263,7 +294,9 @@ bool WebServer::dealclinetdata() {
     }
     return true;
 }
+*/
 
+/*
 void WebServer::dealwithread(int sockfd) {
     tw_timer *timer = users_timer[sockfd].timer;
 
@@ -328,39 +361,40 @@ void WebServer::dealwithwrite(int sockfd) {
         }
     }
 }
+*/
+
+void WebServer::start_reactors() {
+    for (size_t i = 0; i < m_subreactors.size(); ++i) {
+        //printf("want to start subreactors %d\n",i);
+        m_subreactors[i].start();
+    }
+}
 
 // ========== 事件循环 ==========
 void WebServer::eventLoop() {
+    int next = 0;
+    //printf("[Main] eventLoop started, listenfd=%d\n", m_listenfd);
     while (!stop_flag) {
-        int number = epoll_wait(m_epollfd, events, MAX_EVENT_NUMBER, 1000);
-        if (number < 0 && errno != EINTR) {
-            LOG_ERROR("%s", "epoll failure");
+        struct sockaddr_in client_addr;
+        socklen_t len = sizeof(client_addr);
+        int connfd = accept(m_listenfd, (struct sockaddr*)&client_addr, &len);
+        if (connfd < 0) {
+            if (errno == EINTR) {
+                //printf("[Main] accept interrupted by signal\n");
+                continue;
+            }
+            // 其他错误（如 EBADF）则退出
+            //printf("[Main] accept error: %s (errno=%d)\n", strerror(errno), errno);
             break;
         }
-
-        for (int i = 0; i < number; i++) {
-            int sockfd = events[i].data.fd;
-
-            // 新连接
-            if (sockfd == m_listenfd) {
-                bool flag = dealclinetdata();
-                if (!flag) continue;
-            }
-            // 连接断开或出错
-            else if (events[i].events & (EPOLLRDHUP | EPOLLHUP | EPOLLERR)) {
-                deal_timer_wheel(m_timer_wheel, users_timer[sockfd]);
-            }
-            // 读事件
-            else if (events[i].events & EPOLLIN) {
-                dealwithread(sockfd);
-            }
-            // 写事件
-            else if (events[i].events & EPOLLOUT) {
-                dealwithwrite(sockfd);
-            }
+        //printf("[Main] accepted fd %d, dispatching to reactor %d\n", connfd, next);
+        if (http_conn::m_user_count >= MAX_FD) {
+            close(connfd);
+            continue;
         }
-
-        // 驱动时间轮前进
-        m_timer_wheel.tick();
+        //printf("add_connection(%d, client_addr)\n",connfd);
+        m_subreactors[next].add_connection(connfd, client_addr);
+        next = (next + 1) % m_reactor_num;
     }
+    //printf("[Main] eventLoop exited.\n");
 }
