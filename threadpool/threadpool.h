@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <exception>
 #include <pthread.h>
+#include <atomic>
 #include "../lock/locker.h"
 #include "../CGImysql/sql_connection_pool.h"
 
@@ -17,6 +18,9 @@ public:
     ~threadpool();
     bool append(T *request, int state);
     bool append_p(T *request);
+
+    /* 停止线程池，所有工作线程退出 */
+    void shutdown();
 
 private:
     /*工作线程运行的函数，它不断从工作队列中取出任务并执行之*/
@@ -32,9 +36,13 @@ private:
     sem m_queuestat;            //是否有任务需要处理
     connection_pool *m_connPool;  //数据库
     int m_actor_model;          //模型切换
+
+    std::atomic<bool> m_stop;   // ★ 停止标志，通知线程退出
 };
 template <typename T>
-threadpool<T>::threadpool( int actor_model, connection_pool *connPool, int thread_number, int max_requests) : m_actor_model(actor_model),m_thread_number(thread_number), m_max_requests(max_requests), m_threads(NULL),m_connPool(connPool)
+threadpool<T>::threadpool( int actor_model, connection_pool *connPool, int thread_number, int max_requests) 
+    : m_actor_model(actor_model), m_thread_number(thread_number), m_max_requests(max_requests), 
+      m_threads(NULL), m_connPool(connPool), m_stop(false)
 {
     if (thread_number <= 0 || max_requests <= 0)
         throw std::exception();
@@ -48,18 +56,33 @@ threadpool<T>::threadpool( int actor_model, connection_pool *connPool, int threa
             delete[] m_threads;
             throw std::exception();
         }
-        if (pthread_detach(m_threads[i]))
-        {
-            delete[] m_threads;
-            throw std::exception();
-        }
+        // ★ 不再 detach，让析构函数可以 join 等待线程结束
     }
 }
 template <typename T>
 threadpool<T>::~threadpool()
 {
+    shutdown();
     delete[] m_threads;
 }
+
+template <typename T>
+void threadpool<T>::shutdown()
+{
+    m_stop = true;
+    // 唤醒所有等待信号量的线程，让它们检查 m_stop 并退出
+    for (int i = 0; i < m_thread_number; ++i) {
+        m_queuestat.post();
+    }
+    // 等待所有线程结束
+    for (int i = 0; i < m_thread_number; ++i) {
+        if (m_threads[i]) {
+            pthread_join(m_threads[i], NULL);
+            m_threads[i] = 0;
+        }
+    }
+}
+
 template <typename T>
 bool threadpool<T>::append(T *request, int state)
 {
@@ -102,6 +125,12 @@ void threadpool<T>::run()
     while (true)
     {
         m_queuestat.wait();
+        
+        // ★ 检查停止标志
+        if (m_stop) {
+            break;
+        }
+
         m_queuelocker.lock();
         if (m_workqueue.empty())
         {

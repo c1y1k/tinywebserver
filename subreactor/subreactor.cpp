@@ -6,13 +6,6 @@ void SubReactor::remove_pending_reactor_task(int sockfd) {
     m_pending_reactor_tasks.erase(sockfd);
 }
 
-// ========== 工具函数（替代原 Utils 类的部分功能） ==========
-static void setnonblocking(int fd) {
-    int old_option = fcntl(fd, F_GETFL);
-    int new_option = old_option | O_NONBLOCK;
-    fcntl(fd, F_SETFL, new_option);
-}
-
 // 构造函数
 SubReactor::SubReactor(int id, WebServer *server)
     : m_id(id), m_server(server), m_running(true), m_close_log(server->m_close_log)
@@ -36,7 +29,6 @@ SubReactor::SubReactor(int id, WebServer *server)
         users_timer[i].sockfd = -1;
         users_timer[i].timer = nullptr;
         users_timer[i].conn = nullptr;
-        // reactor_id 会在 timer() 中设置
     }
 
     // 从 WebServer 获取客户端连接触发模式
@@ -45,8 +37,18 @@ SubReactor::SubReactor(int id, WebServer *server)
 
 // 启动事件循环线程
 void SubReactor::start() {
-    printf("want to create subreactor thread\n");
     m_thread = std::thread(&SubReactor::event_loop, this);
+}
+
+// ★ 通知事件循环退出并等待线程结束
+void SubReactor::stop() {
+    m_running = false;
+    // 写入 eventfd 以唤醒可能阻塞在 epoll_wait 中的线程
+    uint64_t one = 1;
+    write(m_evfd, &one, sizeof(one));
+    if (m_thread.joinable()) {
+        m_thread.join();
+    }
 }
 
 // 定时器到期回调
@@ -54,18 +56,15 @@ void SubReactor::timer_callback(client_data *user_data) {
     if (!user_data || user_data->sockfd == -1) return;
 
     int fd = user_data->sockfd;
-    printf("[SubReactor %d] closing expired fd %d\n", user_data->reactor_id, fd);
 
     if (user_data->conn) {
         user_data->conn->close_conn();
     } else {
-        printf("connfd小于0\n");
         epoll_ctl(user_data->epollfd, EPOLL_CTL_DEL, fd, 0);
         close(fd);
     }
     user_data->sockfd = -1;
 
-    // 使用 reactor_ptr 指针来调用方法
     if (user_data->reactor_ptr) {
         user_data->reactor_ptr->remove_pending_reactor_task(fd);
     }
@@ -86,28 +85,34 @@ void SubReactor::adjust_timer_wheel(time_wheel &wheel, client_data &client, int 
 }
 
 void SubReactor::deal_timer_wheel(time_wheel &wheel, client_data &client) {
-    int fd = client.sockfd;   // 保存 fd，因为回调可能将其置为 -1
+    int fd = client.sockfd;
 
     tw_timer *timer = client.timer;
     if (timer) {
         if (fd != -1) {
-            timer->cb_func(&client);   // 回调中已调用 remove_pending_reactor_task + close_conn
+            timer->cb_func(&client);
         }
         wheel.del_timer(timer);
+    } else if (fd != -1) {
+        if (client.conn) {
+            client.conn->close_conn();
+        } else {
+            epoll_ctl(client.epollfd, EPOLL_CTL_DEL, fd, 0);
+            close(fd);
+        }
+        client.sockfd = -1;
     }
-    // 注意：timer_callback() 内部已经调用了 remove_pending_reactor_task()，
-    // 因此这里不再重复调用，避免在事件循环遍历 m_pending_reactor_tasks 时
-    // 使迭代器失效导致未定义行为。
+
+    remove_pending_reactor_task(fd);
 }
+
 // 为新连接初始化 http_conn 并添加定时器
 void SubReactor::timer(int connfd, struct sockaddr_in client_address) {
-    // 初始化共享的 http_conn 对象
     m_server->users[connfd].init(connfd, client_address, m_server->m_root,
                                  m_server->m_SQLVerify, m_server->m_CONNTrigmode,
                                  m_server->m_close_log, m_server->m_user,
                                  m_server->m_passWord, m_server->m_databaseName, m_epollfd);
 
-    // 初始化本 Reactor 的 client_data
     users_timer[connfd].address = client_address;
     users_timer[connfd].sockfd = connfd;
     users_timer[connfd].epollfd = m_epollfd;
@@ -116,7 +121,6 @@ void SubReactor::timer(int connfd, struct sockaddr_in client_address) {
     users_timer[connfd].reactor_id = m_id;
     users_timer[connfd].reactor_ptr = this;
 
-    // 在本 Reactor 的时间轮上创建定时器
     tw_timer *timer = m_timer_wheel.add_timer(TIMEOUT);
     if (timer) {
         timer->user_data = &users_timer[connfd];
@@ -130,13 +134,14 @@ void SubReactor::dealwithread(int sockfd) {
     tw_timer *timer = users_timer[sockfd].timer;
 
     if (1 == m_server->m_actormodel) {
-        // 异步 Reactor
         if (timer) adjust_timer_wheel(m_timer_wheel, users_timer[sockfd], TIMEOUT);
-        m_server->m_pool->append(m_server->users + sockfd, 0);
-        m_pending_reactor_tasks.insert(sockfd);   // 记录，不等待
+        if (m_server->m_pool->append(m_server->users + sockfd, 0)) {
+            m_pending_reactor_tasks.insert(sockfd);
+        } else {
+            deal_timer_wheel(m_timer_wheel, users_timer[sockfd]);
+        }
         return;
     } 
-    // Proactor 保持不变
     if (m_server->users[sockfd].read_once()) {
         m_server->m_pool->append_p(m_server->users + sockfd);
         if (timer) adjust_timer_wheel(m_timer_wheel, users_timer[sockfd], TIMEOUT);
@@ -151,8 +156,11 @@ void SubReactor::dealwithwrite(int sockfd) {
 
     if (1 == m_server->m_actormodel) {
         if (timer) adjust_timer_wheel(m_timer_wheel, users_timer[sockfd], TIMEOUT);
-        m_server->m_pool->append(m_server->users + sockfd, 1);
-        m_pending_reactor_tasks.insert(sockfd);
+        if (m_server->m_pool->append(m_server->users + sockfd, 1)) {
+            m_pending_reactor_tasks.insert(sockfd);
+        } else {
+            deal_timer_wheel(m_timer_wheel, users_timer[sockfd]);
+        }
         return;
     }
     if (m_server->users[sockfd].write()) {
@@ -168,39 +176,33 @@ void SubReactor::add_connection(int connfd, struct sockaddr_in addr) {
         std::lock_guard<std::mutex> lock(m_conn_mutex);
         m_pending_conns.emplace(connfd, addr);
     }
-    //printf("[SubReactor %d] writing to eventfd to wake up\n", m_id);
     uint64_t one = 1;
-    ssize_t n = write(m_evfd, &one, sizeof(one));   // 唤醒本 Reactor
-    //printf("[SubReactor %d] wrote %zd bytes to eventfd\n", m_id, n);
+    write(m_evfd, &one, sizeof(one));
 }
 
-// 子线程事件循环
+// ★ 子线程事件循环 — 检查 m_running 并处理 epoll 事件
 void SubReactor::event_loop() {
     epoll_event events[MAX_EVENT_NUMBER];
     while (m_running) {
         int num = epoll_wait(m_epollfd, events, MAX_EVENT_NUMBER, 1000);
         if (num < 0) 
         {
-            if (errno == EINTR) continue;
-            break; // epollfd 被关闭，退出循环
+            if (errno == EINTR) {
+                if (!m_running) break;  // 收到停止信号且在关闭中，直接退出
+                continue;
+            }
+            break;
         }
-        //printf("subreactor yes\n");
         for (int i = 0; i < num; ++i) {
             int sockfd = events[i].data.fd;
             if (sockfd == m_evfd) {
-                    // 有新连接通知
-                //printf("subreactor recive new connfd\n");
                 handle_new_connections();
             } else if (events[i].events & (EPOLLRDHUP | EPOLLHUP | EPOLLERR)) {
                 deal_timer_wheel(m_timer_wheel, users_timer[sockfd]);
             } else if (events[i].events & EPOLLIN) {
-                //printf("subreactor read message\n");
                 dealwithread(sockfd);
-                //printf("subreactor finish reading message\n");
             } else if (events[i].events & EPOLLOUT) {
-                //printf("subreactor write message\n");
                 dealwithwrite(sockfd);
-                //printf("subreactor finish writing message\n");
             }
         }
         // 异步 Reactor：处理已完成的任务
@@ -208,13 +210,9 @@ void SubReactor::event_loop() {
             int fd = *it;
             if (1 == m_server->users[fd].improv) {
                 if (1 == m_server->users[fd].timer_flag) {
-                    // deal_timer_wheel 内部调用 timer_callback，
-                    // timer_callback 已调用 remove_pending_reactor_task(fd) 从集合中删除了该条目，
-                    // 因此 it 已失效。不能使用 erase(it)。
                     deal_timer_wheel(m_timer_wheel, users_timer[fd]);
                     m_server->users[fd].timer_flag = 0;
                     m_server->users[fd].improv = 0;
-                    // 使用 upper_bound 找到下一个有效的迭代器
                     it = m_pending_reactor_tasks.upper_bound(fd);
                 } else {
                     m_server->users[fd].improv = 0;
@@ -228,21 +226,18 @@ void SubReactor::event_loop() {
     }
 }
 
-// 析构函数
+// ★ 析构函数 — 如果线程还在运行则 detach（stop() 应已提前调用）
 SubReactor::~SubReactor() {
-    m_running = false;
     if (m_thread.joinable()) {
-        m_thread.join();
+        m_thread.detach();
     }
     close(m_epollfd);
     close(m_evfd);
 }
 
 void SubReactor::handle_new_connections() {
-    // 读取 eventfd 清零
     uint64_t buf;
     while (read(m_evfd, &buf, sizeof(buf)) > 0) {
-        // 清空计数器
     }
 
     std::queue<std::pair<int, sockaddr_in>> temp_queue;
@@ -257,20 +252,6 @@ void SubReactor::handle_new_connections() {
         sockaddr_in addr = conn_info.second;
         temp_queue.pop();
 
-        // 设置非阻塞（无论 LT 还是 ET，都建议非阻塞）
-        setnonblocking(connfd);
-
-        // 初始化连接和定时器
         timer(connfd, addr);
-
-        // 根据触发模式构造 epoll 事件
-        epoll_event ev;
-        memset(&ev, 0, sizeof(ev));
-        ev.data.fd = connfd;
-        ev.events = EPOLLIN | EPOLLRDHUP;           // 基础事件
-        if (m_conn_trigmode == 1) {
-            ev.events |= EPOLLET;                   // 边缘触发
-        }
-        epoll_ctl(m_epollfd, EPOLL_CTL_ADD, connfd, &ev);
     }
 }

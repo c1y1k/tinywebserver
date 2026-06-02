@@ -13,6 +13,7 @@
 #include <sys/epoll.h>
 #include <signal.h>
 #include <deque>
+#include <unistd.h>   // sysconf
 
 #include "./threadpool/threadpool.h"
 #include "./http/http_conn.h"
@@ -41,16 +42,10 @@ public:
     void eventListen();
     void eventLoop();
 
-    //void timer(int connfd, struct sockaddr_in client_address);
-    //bool dealclinetdata();
-    //void dealwithread(int sockfd);
-    //void dealwithwrite(int sockfd);
     void tick();
 
     //运行子线程
     void start_reactors();
-
-    //static void timer_callback(client_data *user_data);
 
 public:
     // 基础
@@ -84,12 +79,6 @@ public:
     int m_TRIGMode;
     int m_LISTENTrigmode;
     int m_CONNTrigmode;
-
-    /*
-    // 定时器相关
-    client_data *users_timer;
-    time_wheel m_timer_wheel;
-    */
 
     //子reactor相关
     std::deque<SubReactor> m_subreactors;

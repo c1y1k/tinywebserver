@@ -17,4 +17,19 @@ core.*
 # IDE 配置
 .vscode/
 .idea/
+
+# 性能分析产物
 perf.data*
+out.perf
+out.folded
+flamegraph.svg
+
+# CGI 编译产物
+root/CGISQL.cgi
+
+# 压测工具本地编译产物
+test_presure/webbench-1.5/webbench
+
+# Valgrind 分析日志
+valgrind*.log
+vg_*.log

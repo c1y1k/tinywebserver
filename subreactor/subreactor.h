@@ -26,6 +26,7 @@ public:
     SubReactor(int id, WebServer *server);
     ~SubReactor();
     void start();                                    // 启动事件循环线程
+    void stop();                                     // ★ 主动通知事件循环退出
     void add_connection(int connfd, struct sockaddr_in addr); // 主线程调用，传递新连接
     void remove_pending_reactor_task(int sockfd);
 
@@ -42,14 +43,18 @@ private:
     WebServer *m_server;                             // 指向主服务器，用于访问共享资源(users[], 线程池等)
     int m_epollfd;                                   // 本 Reactor 的 epoll 实例
     int m_evfd;                                      // eventfd，用于主线程唤醒本 Reactor
-    bool m_running;
+    std::atomic<bool> m_running;                     // ★ 改为原子变量
     int m_close_log;
 
     int m_conn_trigmode;                             //客户端连接的触发模式：0=LT, 1=ET
     std::set<int> m_pending_reactor_tasks;           //当前提交任务
 
-    time_wheel m_timer_wheel;                        // 本 Reactor 的时间轮
+    // ⚠️ 声明顺序注意（C++ 按反向顺序析构）：
+    //   users_timer  必须先于 m_timer_wheel 声明，
+    //   这样 ~time_wheel() 执行时 users_timer 仍存活，
+    //   避免析构时遍历 timer 链表访问到已销毁的 user_data。
     std::vector<client_data> users_timer;            // 本 Reactor 的连接上下文数组
+    time_wheel m_timer_wheel;                        // 本 Reactor 的时间轮
 
     std::thread m_thread;                            // 事件循环线程
 

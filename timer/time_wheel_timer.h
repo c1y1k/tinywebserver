@@ -188,7 +188,7 @@ public:
         }
 
         /* 转动时间轮，当前槽编号加1 */
-        cur_slot = (++cur_slot) % N;
+        cur_slot = (cur_slot + 1) % N;
     }
 
 private:
