@@ -6,7 +6,7 @@ server
 # core dump 文件
 core.*
 
-# 日志文件
+# 日志文件 (已归类到 logs/)
 *_ServerLog
 *.log
 
@@ -18,7 +18,7 @@ core.*
 .vscode/
 .idea/
 
-# 性能分析产物
+# 性能分析原始数据 (已归类到 profiling/)
 perf.data*
 out.perf
 out.folded
@@ -30,6 +30,6 @@ root/CGISQL.cgi
 # 压测工具本地编译产物
 test_presure/webbench-1.5/webbench
 
-# Valgrind 分析日志
+# Valgrind 分析日志 (已归类到 logs/)
 valgrind*.log
 vg_*.log

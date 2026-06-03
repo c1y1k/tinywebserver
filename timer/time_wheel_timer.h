@@ -71,6 +71,7 @@ public:
      * 返回创建的定时器指针，便于后续操作（如删除、调整）。
      */
     tw_timer *add_timer(int timeout) {
+        //printf("add_timer() %d\n",timeout);
         if (timeout < 0) {
             return NULL;
         }
@@ -96,8 +97,7 @@ public:
 
         /* 如果目标槽为空，则直接作为槽的头结点 */
         if (!slots[ts]) {
-            printf("add timer, rotation is %d, ts is %d, cur_slot is %d\n",
-                   rotation, ts, cur_slot);
+            //printf("add timer, rotation is %d, ts is %d, cur_slot is %d\n", rotation, ts, cur_slot);
             slots[ts] = timer;
         } else {
             /* 否则插入到槽链表的头部（无序插入） */
@@ -152,6 +152,7 @@ public:
         tw_timer *tmp = slots[cur_slot];
 
         while (tmp) {
+        //printf("tick\n");
             if (tmp->rotation > 0) {
                 /* 还未轮到，圈数减1 */
                 tmp->rotation--;
@@ -167,7 +168,7 @@ public:
 
                 if (tmp == slots[cur_slot]) {
                     /* 删除的是槽的头结点 */
-                    printf("delete header in cur_slot\n");
+                    //printf("delete header in cur_slot\n");
                     slots[cur_slot] = tmp->next;
                     delete tmp;
                     if (slots[cur_slot]) {
@@ -176,6 +177,7 @@ public:
                     tmp = slots[cur_slot];
                 } else {
                     /* 删除的是中间或尾部节点 */
+                    //printf("delete noheader in cur_slot\n");
                     tmp->prev->next = tmp->next;
                     if (tmp->next) {
                         tmp->next->prev = tmp->prev;

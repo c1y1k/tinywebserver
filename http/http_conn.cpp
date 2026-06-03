@@ -1,5 +1,6 @@
 #include "http_conn.h"
 
+#include "../subreactor/subreactor.h"
 #include <mysql/mysql.h>
 #include <fstream>
 
@@ -132,7 +133,7 @@ void modfd(int epollfd, int fd, int ev, int TRIGMode)
     epoll_ctl(epollfd, EPOLL_CTL_MOD, fd, &event);
 }
 
-int http_conn::m_user_count = 0;
+std::atomic<int> http_conn::m_user_count{0};
 
 
 //关闭连接，关闭一个连接，客户总量减一
@@ -198,10 +199,9 @@ void http_conn::init()
     m_write_idx = 0;
     cgi = 0;
     m_state = 0;
-    timer_flag = 0;
-    improv = 0;
+    m_reactor = nullptr;
     // 清除 mmap 指针，防止 keep-alive 重用连接时出现悬挂指针
-    m_file_address = 0;
+  m_file_fd = -1;
 
     memset(m_read_buf, '\0', READ_BUFFER_SIZE);
     memset(m_write_buf, '\0', WRITE_BUFFER_SIZE);
@@ -477,16 +477,17 @@ http_conn::HTTP_CODE http_conn::do_request()
         name[i - 5] = '\0';
 
         int j = 0;
-        for (i = i + 10; m_string[i] != '\0'; ++i, ++j)
+        for (i = i + 1; m_string[i] != '\0'; ++i, ++j)
             password[j] = m_string[i];
         password[j] = '\0';
 
+        //同步线程验证
         if (0 == m_SQLVerify)
         {
             if (*(p + 1) == '3')
             {
-                //如果是注册，先检测数据库中是否有重名的
-                //没有重名的，进行增加数据
+                //如果是注册，先检测数据库中重名
+                //如果没有重名，则增加数据
                 char *sql_insert = (char *)malloc(sizeof(char) * 200);
                 strcpy(sql_insert, "INSERT INTO user(username, passwd) VALUES(");
                 strcat(sql_insert, "'");
@@ -511,7 +512,7 @@ http_conn::HTTP_CODE http_conn::do_request()
                     strcpy(m_url, "/registerError.html");
             }
             //如果是登录，直接判断
-            //若浏览器端输入的用户名和密码在表中可以查找到，返回1，否则返回0
+            //若浏览器端输入的用户名和密码在map中，若无，则返回登录失败
             else if (*(p + 1) == '2')
             {
                 if (users.find(name) != users.end() && users[name] == password)
@@ -520,13 +521,14 @@ http_conn::HTTP_CODE http_conn::do_request()
                     strcpy(m_url, "/logError.html");
             }
         }
-        else if (1 == m_SQLVerify)
+        //CGISQL
+        //采用cgi的校验方式，通过子进程的标准输出和环境变量，来获取数据库校验结果
+        else
         {
-            //注册
             if (*(p + 1) == '3')
             {
-                //如果是注册，先检测数据库中是否有重名的
-                //没有重名的，进行增加数据
+                //如果是注册，先检测数据库中重名
+                //如果没有重名，则增加数据
                 char *sql_insert = (char *)malloc(sizeof(char) * 200);
                 strcpy(sql_insert, "INSERT INTO user(username, passwd) VALUES(");
                 strcat(sql_insert, "'");
@@ -543,83 +545,29 @@ http_conn::HTTP_CODE http_conn::do_request()
                     m_lock.unlock();
 
                     if (!res)
-                    {
                         strcpy(m_url, "/log.html");
-                        m_lock.lock();
-                        //每次都需要重新更新id_passwd.txt
-                        ofstream out("./CGImysql/id_passwd.txt", ios::app);
-                        out << name << " " << password << endl;
-                        out.close();
-                        m_lock.unlock();
-                    }
                     else
                         strcpy(m_url, "/registerError.html");
                 }
                 else
                     strcpy(m_url, "/registerError.html");
             }
-            //登录
             else if (*(p + 1) == '2')
             {
-                pid_t pid;
-                int pipefd[2];
-                if (pipe(pipefd) < 0)
-                {
-                    LOG_ERROR("pipe() error:%d", 4);
-                    return BAD_REQUEST;
-                }
-                if ((pid = fork()) < 0)
-                {
-                    LOG_ERROR("fork() error:%d", 3);
-                    return BAD_REQUEST;
-                }
-
-                if (pid == 0)
-                {
-                    //标准输出，文件描述符是1，然后将输出重定向到管道写端
-                    dup2(pipefd[1], 1);
-                    //关闭管道的读端
-                    close(pipefd[0]);
-                    //父进程去执行cgi程序，m_real_file,name,password为输入
-                    execl(m_real_file, name, password, "./CGImysql/id_passwd.txt", "1", NULL);
-                }
+                if (users.find(name) != users.end() && users[name] == password)
+                    strcpy(m_url, "/welcome.html");
                 else
-                {
-                    //子进程关闭写端，打开读端，读取父进程的输出
-                    close(pipefd[1]);
-                    char result;
-                    int ret = read(pipefd[0], &result, 1);
-
-                    if (ret != 1)
-                    {
-                        LOG_ERROR("管道read error:ret=%d", ret);
-                        return BAD_REQUEST;
-                    }
-
-                    LOG_INFO("%s", "登录检测");
-
-                    //当用户名和密码正确，则显示welcome界面，否则显示错误界面
-                    if (result == '1')
-                        strcpy(m_url, "/welcome.html");
-                    else
-                        strcpy(m_url, "/logError.html");
-
-                    //回收进程资源
-                    waitpid(pid, NULL, 0);
-                }
+                    strcpy(m_url, "/logError.html");
             }
         }
     }
 
-    // 认证处理完毕，重置 cgi 标志以便后续提供重定向页面文件
-    cgi = 0;
-
-    // 导航路由：处理页面跳转（/0->register, /1->log, /5->picture, /6->video, /7->fans）
     if (*(p + 1) == '0')
     {
         char *m_url_real = (char *)malloc(sizeof(char) * 200);
         strcpy(m_url_real, "/register.html");
         strncpy(m_real_file + len, m_url_real, strlen(m_url_real));
+
         free(m_url_real);
     }
     else if (*(p + 1) == '1')
@@ -627,6 +575,7 @@ http_conn::HTTP_CODE http_conn::do_request()
         char *m_url_real = (char *)malloc(sizeof(char) * 200);
         strcpy(m_url_real, "/log.html");
         strncpy(m_real_file + len, m_url_real, strlen(m_url_real));
+
         free(m_url_real);
     }
     else if (*(p + 1) == '5')
@@ -634,6 +583,7 @@ http_conn::HTTP_CODE http_conn::do_request()
         char *m_url_real = (char *)malloc(sizeof(char) * 200);
         strcpy(m_url_real, "/picture.html");
         strncpy(m_real_file + len, m_url_real, strlen(m_url_real));
+
         free(m_url_real);
     }
     else if (*(p + 1) == '6')
@@ -641,6 +591,7 @@ http_conn::HTTP_CODE http_conn::do_request()
         char *m_url_real = (char *)malloc(sizeof(char) * 200);
         strcpy(m_url_real, "/video.html");
         strncpy(m_real_file + len, m_url_real, strlen(m_url_real));
+
         free(m_url_real);
     }
     else if (*(p + 1) == '7')
@@ -648,56 +599,38 @@ http_conn::HTTP_CODE http_conn::do_request()
         char *m_url_real = (char *)malloc(sizeof(char) * 200);
         strcpy(m_url_real, "/fans.html");
         strncpy(m_real_file + len, m_url_real, strlen(m_url_real));
+
         free(m_url_real);
     }
     else
         strncpy(m_real_file + len, m_url, FILENAME_LEN - len - 1);
 
-    // 获取文件状态信息
     if (stat(m_real_file, &m_file_stat) < 0)
-    {
         return NO_RESOURCE;
-    }
 
-    // 判断文件权限（其他用户是否有读权限）
     if (!(m_file_stat.st_mode & S_IROTH))
-    {
         return FORBIDDEN_REQUEST;
-    }
 
-    // 如果是目录，返回 BAD_REQUEST
     if (S_ISDIR(m_file_stat.st_mode))
-    {
         return BAD_REQUEST;
+
+    m_file_fd = open(m_real_file, O_RDONLY);
+    if (m_file_fd < 0) {
+        return INTERNAL_ERROR;
     }
-
-    // 以只读方式打开文件
-    int fd = open(m_real_file, O_RDONLY);
-    if (fd < 0)
-    {
-        return NO_RESOURCE;
-    }
-
-    // 创建内存映射
-    m_file_address = (char *)mmap(0, m_file_stat.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
-
-    if (m_file_address == MAP_FAILED)
-    {
-        return NO_RESOURCE;
-    }
-
     return FILE_REQUEST;
 }
 
+// 改为
 void http_conn::unmap()
 {
-    if (m_file_address)
+    if (m_file_fd >= 0)
     {
-        munmap(m_file_address, m_file_stat.st_size);
-        m_file_address = 0;
+        close(m_file_fd);
+        m_file_fd = -1;
     }
 }
+
 bool http_conn::write()
 {
     int temp = 0;
@@ -709,11 +642,12 @@ bool http_conn::write()
         return true;
     }
 
-    while (1)
+    // 阶段1：发送 HTTP 响应头
+    while (bytes_have_send < m_write_idx)
     {
-        temp = writev(m_sockfd, m_iv, m_iv_count);
-
-        if (temp < 0)
+        temp = ::write(m_sockfd, m_write_buf + bytes_have_send,
+                     m_write_idx - bytes_have_send);
+        if (temp <= 0)
         {
             if (errno == EAGAIN)
             {
@@ -723,46 +657,53 @@ bool http_conn::write()
             unmap();
             return false;
         }
-
         bytes_have_send += temp;
         bytes_to_send -= temp;
-        if (bytes_have_send >= m_iv[0].iov_len)
-        {
-            m_iv[0].iov_len = 0;
-            m_iv[1].iov_base = m_file_address + (bytes_have_send - m_write_idx);
-            m_iv[1].iov_len = bytes_to_send;
-        }
-        else
-        {
-            m_iv[0].iov_base = m_write_buf + bytes_have_send;
-            m_iv[0].iov_len = m_iv[0].iov_len - bytes_have_send;
-        }
+    }
 
-        if (bytes_to_send <= 0)
+    // 阶段2：发送文件内容（sendfile）
+    if (m_file_fd >= 0 && bytes_have_send >= m_write_idx)
+    {
+        off_t offset = bytes_have_send - m_write_idx;
+        while (bytes_to_send > 0)
         {
-            unmap();
-            modfd(m_epollfd, m_sockfd, EPOLLIN, m_TRIGMode);
-
-            if (m_linger)
+            temp = sendfile(m_sockfd, m_file_fd, &offset,
+                            m_file_stat.st_size - offset);
+            if (temp <= 0)
             {
-                init();
-                return true;
-            }
-            else
-            {
+                if (errno == EAGAIN)
+                {
+                    modfd(m_epollfd, m_sockfd, EPOLLOUT, m_TRIGMode);
+                    return true;
+                }
+                unmap();
                 return false;
             }
+            bytes_have_send += temp;
+            bytes_to_send -= temp;
         }
     }
+
+    // 发送完成
+    unmap();
+    modfd(m_epollfd, m_sockfd, EPOLLIN, m_TRIGMode);
+
+    if (m_linger)
+    {
+        init();
+        return true;
+    }
+    return false;
 }
+
 bool http_conn::add_response(const char *format, ...)
 {
     if (m_write_idx >= WRITE_BUFFER_SIZE)
         return false;
     va_list arg_list;
     va_start(arg_list, format);
-    int len = vsnprintf(m_write_buf + m_write_idx, WRITE_BUFFER_SIZE - 1 - m_write_idx, format, arg_list);
-    if (len >= (WRITE_BUFFER_SIZE - 1 - m_write_idx))
+    int len = vsnprintf(m_write_buf + m_write_idx, WRITE_BUFFER_SIZE - m_write_idx - 1, format, arg_list);
+    if (len >= (WRITE_BUFFER_SIZE - m_write_idx - 1))
     {
         va_end(arg_list);
         return false;
@@ -774,34 +715,33 @@ bool http_conn::add_response(const char *format, ...)
 
     return true;
 }
+bool http_conn::add_content(const char *content)
+{
+    return add_response("%s", content);
+}
 bool http_conn::add_status_line(int status, const char *title)
 {
-    return add_response("%s %d %s\r\n", (m_http_version == HTTP_11) ? "HTTP/1.1" : "HTTP/1.0", status, title);
+    return add_response("%s %d %s\r\n", "HTTP/1.1", status, title);
 }
-bool http_conn::add_headers(int content_len)
+bool http_conn::add_headers(int content_length)
 {
-    return add_content_length(content_len) && add_linger() &&
-           add_blank_line();
-}
-bool http_conn::add_content_length(int content_len)
-{
-    return add_response("Content-Length:%d\r\n", content_len);
+    return add_content_length(content_length) && add_linger() && add_blank_line();
 }
 bool http_conn::add_content_type()
 {
     return add_response("Content-Type:%s\r\n", "text/html");
 }
+bool http_conn::add_content_length(int content_length)
+{
+    return add_response("Content-Length:%d\r\n", content_length);
+}
 bool http_conn::add_linger()
 {
-    return add_response("Connection: %s\r\n", m_linger ? "keep-alive" : "close");
+    return add_response("Connection:%s\r\n", (m_linger == true) ? "keep-alive" : "close");
 }
 bool http_conn::add_blank_line()
 {
     return add_response("%s", "\r\n");
-}
-bool http_conn::add_content(const char *content)
-{
-    return add_response("%s", content);
 }
 bool http_conn::process_write(HTTP_CODE ret)
 {
@@ -837,11 +777,6 @@ bool http_conn::process_write(HTTP_CODE ret)
         if (m_file_stat.st_size != 0)
         {
             add_headers(m_file_stat.st_size);
-            m_iv[0].iov_base = m_write_buf;
-            m_iv[0].iov_len = m_write_idx;
-            m_iv[1].iov_base = m_file_address;
-            m_iv[1].iov_len = m_file_stat.st_size;
-            m_iv_count = 2;
             bytes_to_send = m_write_idx + m_file_stat.st_size;
             return true;
         }
@@ -862,25 +797,22 @@ bool http_conn::process_write(HTTP_CODE ret)
     bytes_to_send = m_write_idx;
     return true;
 }
-void http_conn::process()
+bool http_conn::process()
 {
     HTTP_CODE read_ret = process_read();
     if (read_ret == NO_REQUEST)
     {
         modfd(m_epollfd, m_sockfd, EPOLLIN, m_TRIGMode);
-        return;
+        return true;
     }
+    // ★ process_write() 成功时 modfd EPOLLOUT 已在 process_write() 内部处理
     bool write_ret = process_write(read_ret);
-    if (!write_ret)
+    if (write_ret)
     {
-        // 不在 process() 中直接调用 close_conn()，而是通过 timer_flag 信号
-        // 让 event loop 负责调用 deal_timer_wheel() → timer_callback() → close_conn()
-        // 这样可以确保定时器从时间轮中被正确删除，避免悬挂定时器。
-        timer_flag = 1;
-        improv = 1;
-    }
-    else
-    {
+        // process_write() 设置了 m_iv 和 bytes_to_send，
+        // 并已通过 modfd(m_epollfd, m_sockfd, EPOLLOUT, m_TRIGMode) 注册写事件。
+        // 由 reactor 收到 completion 通知后等待 EPOLLOUT 即可。
         modfd(m_epollfd, m_sockfd, EPOLLOUT, m_TRIGMode);
     }
+    return write_ret;
 }

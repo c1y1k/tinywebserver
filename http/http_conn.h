@@ -4,6 +4,7 @@
 #include <signal.h>
 #include <sys/types.h>
 #include <sys/epoll.h>
+#include <sys/sendfile.h>
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -26,6 +27,7 @@
 #include "../CGImysql/sql_connection_pool.h"
 #include "../log/log.h"
 
+class SubReactor;  // 前向声明
 class time_wheel;
 
 class http_conn
@@ -83,7 +85,7 @@ public:
 public:
     void init(int sockfd, const sockaddr_in &addr, char *, int, int, int, string user, string passwd, string sqlname, int epollfd = -1);
     void close_conn(bool real_close = true);
-    void process();
+    bool process();   // ★ 改为返回 bool，true=成功，false=需要关闭连接
     bool read_once();
     bool write();
     sockaddr_in *get_address()
@@ -92,8 +94,14 @@ public:
     }
     void initmysql_result(connection_pool *connPool);
     void initresultFile(connection_pool *connPool);
-    int timer_flag;
-    int improv;
+
+    // ★ 指向拥有此连接的 SubReactor，由 reactor 在 timer() 中设置，
+    //    worker 线程利用它回调 completion 通知，无需轮询原子变量。
+    SubReactor *m_reactor;
+
+    int m_sockfd;                      // ★ 改为 public，threadpool 需要访问
+    int m_state;                       //读为0, 写为1
+    int m_epollfd;
 
 private:
     void init();
@@ -116,13 +124,10 @@ private:
     bool add_blank_line();
 
 public:
-    int m_epollfd;
-    static int m_user_count;
+    static std::atomic<int> m_user_count;   // ★ 改为 atomic<int>，多 reactor 线程安全
     MYSQL *mysql;
-    int m_state;  //读为0, 写为1
 
 private:
-    int m_sockfd;
     sockaddr_in m_address;
     char m_read_buf[READ_BUFFER_SIZE];
     int m_read_idx;
@@ -138,7 +143,7 @@ private:
     char *m_host;
     int m_content_length;
     bool m_linger;
-    char *m_file_address;
+    int m_file_fd;
     struct stat m_file_stat;
     struct iovec m_iv[2];
     int m_iv_count;

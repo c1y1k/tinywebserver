@@ -36,9 +36,17 @@ WebServer::WebServer()
 
     long nproc = sysconf(_SC_NPROCESSORS_ONLN);
     if (nproc > 0) {
-        m_reactor_num = static_cast<int>(nproc);
+        // ★ 避免 CPU 过度订阅：reactor 线程数不超过物理核数的一半
+        //   留下足够的核给工作线程池和主线程
+        int cpu_count = static_cast<int>(nproc);
+        // ★ 保守策略：reactor 数 ≤ max(1, ceil(cpu_count/2))
+        //   8 核 → 最多 4 个 reactor
+        m_reactor_num = (cpu_count + 1) / 2;
+        if (m_reactor_num > 4) {
+            m_reactor_num = 4;
+        }
     }
-    printf("m_reactor_num=%d\n",m_reactor_num);
+    printf("m_reactor_num=%d (nproc=%ld)\n", m_reactor_num, nproc);
 
     // ★ 在创建任何子线程前阻塞 SIGTERM/SIGINT，子线程将继承该信号屏蔽字，
     //   确保只有主线程的 sigtimedwait 能收到这些信号。
@@ -86,12 +94,14 @@ void WebServer::init(int port, string user, string passWord, string databaseName
     m_close_log = close_log;
     m_actormodel = actor_model;
 
-    if (m_reactor_num > m_thread_num) {
-        m_reactor_num = m_thread_num;
+    // ★ 二次约束：reactor 数不能超过工作线程数的一半（留一半给工作线程）
+    if (m_reactor_num > m_thread_num / 2) {
+        m_reactor_num = (m_thread_num / 2 > 0) ? m_thread_num / 2 : 1;
     }
     if (m_reactor_num < 1) {
         m_reactor_num = 1;
     }
+    printf("final m_reactor_num=%d, m_thread_num=%d\n", m_reactor_num, m_thread_num);
 }
 
 void WebServer::trig_mode() {
@@ -208,7 +218,7 @@ void WebServer::eventLoop() {
             break;
         }
 
-        int num = epoll_wait(m_epollfd, events, 16, 500);
+        int num = epoll_wait(m_epollfd, events, 30, 500);
         if (num < 0) {
             if (errno == EINTR) continue;
             break;

@@ -142,37 +142,61 @@ void threadpool<T>::run()
         m_queuelocker.unlock();
         if (!request)
             continue;
+
+        // ★ 不再使用 impro/timer_flag 原子变量轮询，
+        //    改用 notify_completion() 事件驱动通知 reactor。
+        //    注意：仅 Reactor 模型需要通知；Proactor 模型下 reactor
+        //    通过 EPOLLOUT 事件直接处理写操作。
+
         if (1 == m_actor_model)
         {
+            // ========== Reactor 模型 ==========
+            // reactor 调度 I/O，工作线程处理 / 写入
             if (0 == request->m_state)
             {
+                // 读任务：reactor 已读取数据，worker 处理并构建响应
                 if (request->read_once())
                 {
-                    request->improv = 1;
                     connectionRAII mysqlcon(&request->mysql, m_connPool);
-                    request->process();
+                    bool ok = request->process();   // ★ process() 返回 bool
+                    if (request->m_reactor) {
+                        request->m_reactor->notify_completion(request->m_sockfd, ok ? 0 : 1);
+                    }
                 }
                 else
                 {
-                    request->improv = 1;
-                    request->timer_flag = 1;
+                    // 读失败，通知 reactor 关闭连接
+                    if (request->m_reactor) {
+                        request->m_reactor->notify_completion(request->m_sockfd, 1);
+                    }
                 }
             }
             else
             {
+                // 写任务：worker 写入响应
                 if (request->write())
                 {
-                    request->improv = 1;
+                    // 写入成功，通知 reactor
+                    if (request->m_reactor) {
+                        request->m_reactor->notify_completion(request->m_sockfd, 0);
+                    }
                 }
                 else
                 {
-                    request->improv = 1;
-                    request->timer_flag = 1;
+                    // 写入失败，通知 reactor 关闭连接
+                    if (request->m_reactor) {
+                        request->m_reactor->notify_completion(request->m_sockfd, 1);
+                    }
                 }
             }
         }
         else
         {
+            // ========== Proactor 模型 ==========
+            // reactor 处理所有 I/O（read/write），worker 只处理计算。
+            // process() 内部通过 process_write() → modfd(EPOLLOUT)
+            // 通知 reactor 可以开始发送响应。
+            // 无需 notify_completion - reactor 通过 EPOLLOUT 事件驱动。
             connectionRAII mysqlcon(&request->mysql, m_connPool);
             request->process();
         }
